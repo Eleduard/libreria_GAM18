@@ -1,131 +1,64 @@
-# Compilación, Empaquetado y Distribución
+# Compilación, empaquetado y distribución
 
-Esta guía explica cómo compilar la librería `@genexus/gam-auth` como paquete independiente en formato **ES Modules (ESM)**, empaquetarla con `npm pack` e instalarla en cualquier proyecto externo.
-
----
-
-## 1. Configuración de Compilación (`vite.config.lib.mts`)
-
-La librería debe compilarse exclusivamente en formato ESM moderno (`formats: ['es']`), excluyendo `react` y `react-dom` para evitar duplicación de instancias de React en las aplicaciones consumidoras:
-
-```typescript
-// vite.config.lib.mts
-import { defineConfig } from 'vite';
-import path from 'path';
-
-export default defineConfig({
-  build: {
-    outDir: 'dist-lib',
-    lib: {
-      entry: path.resolve(import.meta.dirname, 'src/lib/index.ts'),
-      name: 'GamAuth',
-      fileName: 'index',
-      formats: ['es'], // Produce únicamente dist-lib/index.js (ESM limpio)
-    },
-    rollupOptions: {
-      // Excluir dependencias de React para que use la instancia de la app cliente
-      external: ['react', 'react-dom', 'react/jsx-runtime'],
-      output: {
-        globals: {
-          react: 'React',
-          'react-dom': 'ReactDOM',
-          'react/jsx-runtime': 'ReactJSXRuntime',
-        },
-      },
-    },
-  },
-});
-```
+La librería se compila a **ES Modules** con Vite (modo librería) y los tipos se generan con `tsc`.
 
 ---
 
-## 2. Configuración de Tipos TypeScript (`tsconfig.lib.json`)
+## Scripts
 
-Para generar los archivos de declaración de tipos (`.d.ts`):
+| Script | Qué hace |
+| :--- | :--- |
+| `npm run typecheck` | Verifica tipos de `src/` y `test/`. |
+| `npm test` | Ejecuta los tests (Vitest, con jsdom para React). |
+| `npm run build` | Limpia `dist/`, compila `index`, `react` y `server` con Vite, y emite los `.d.ts` en `dist/types`. |
+| `npm run check:dist` | Verifica que el build no tenga configuración de entorno embebida (ver abajo). |
+| `npm pack` | Ejecuta `prepack` (`build` + `check:dist`) y genera el `.tgz`. |
 
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node"],
-    "jsx": "react-jsx",
-    "declaration": true,
-    "emitDeclarationOnly": true,
-    "rootDir": "./src/lib",
-    "outDir": "./dist-lib/types",
-    "strict": true,
-    "skipLibCheck": true
-  },
-  "include": ["src/lib/**/*"]
-}
-```
+## Entry points (`package.json` → `exports`)
 
----
+| Subpath | Archivo | Importa React |
+| :--- | :--- | :--- |
+| `@eleduard/gam-auth` | `dist/index.js` | No |
+| `@eleduard/gam-auth/react` | `dist/react.js` | Sí (peer dependency) |
+| `@eleduard/gam-auth/server` | `dist/server.js` | No |
 
-## 3. Configuración de `package.json`
+En cada entrada, la condición `types` va **primero**. Si va después de `import`, TypeScript no encuentra los tipos. React es una `peerDependency` opcional: un backend que solo usa `/server` no necesita tenerlo instalado.
 
-En el `package.json` de la librería, se definen los puntos de entrada compilados y el script de build:
+## Por qué la librería no lee variables de entorno
 
-```json
-{
-  "name": "@genexus/gam-auth",
-  "version": "1.0.03",
-  "type": "module",
-  "main": "./dist-lib/index.js",
-  "module": "./dist-lib/index.js",
-  "types": "./dist-lib/types/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist-lib/types/index.d.ts",
-      "import": "./dist-lib/index.js",
-      "default": "./dist-lib/index.js"
-    }
-  },
-  "files": [
-    "dist-lib"
-  ],
-  "scripts": {
-    "build:lib": "vite build --config vite.config.lib.mts && tsc --project tsconfig.lib.json"
-  }
-}
-```
+En la v1, la librería leía `import.meta.env`. Al compilarla, Vite **reemplazaba** `import.meta.env` por un objeto con los valores del `.env` de desarrollo, que quedaban embebidos en `dist`. Las apps que la instalaban heredaban el client ID, la URL de GAM y el redirect URI del desarrollador.
 
----
+En la v2:
+- El código no accede a `import.meta.env` ni a `process.env`. La app pasa su configuración, o su objeto de entorno a `getGamConfigFromEnv(env)` / `getGamServerConfigFromEnv(env)`.
+- `vite.config.ts` usa un `envPrefix` que no coincide con ninguna variable real.
+- `npm run check:dist` falla si `dist/`:
+  - contiene algún valor de los archivos `.env` locales,
+  - usa `import.meta.env` o `process.env`,
+  - contiene un objeto literal de variables `VITE_*`,
+  - o si `index.js` o `server.js` importan React.
 
-## 4. Generar el Archivo Empaquetado (`.tgz`)
+  Además se ejecuta automáticamente antes de `npm pack`.
 
-1. Abre la terminal en la raíz del proyecto de la librería.
-2. Ejecuta el script de compilación:
-   ```bash
-   npm run build:lib
-   ```
-3. Ejecuta `npm pack` para crear el tarball:
-   ```bash
-   npm pack
-   ```
-
-Esto creará en la raíz del proyecto un archivo comprimido listo para distribución, por ejemplo:
-`genexus-gam-auth-1.0.03.tgz`
-
----
-
-## 5. Instalación en la Aplicación Destino
-
-Para instalar el paquete local en tu otra aplicación:
+## Generar el `.tgz`
 
 ```bash
-# En la terminal de tu otra aplicación:
-npm install "D:\Proyectos\libreria_gam\genexus-gam-auth-1.0.03.tgz"
+npm install
+npm test
+npm pack            # build + check:dist + empaquetado
+# → eleduard-gam-auth-2.0.0.tgz
 ```
 
-### 💡 Cómo evitar problemas de caché al reinstalar:
-Si ya tenías instalada una versión previa y necesitas actualizarla:
-1. Sube el número de versión en `package.json` (ej: de `1.0.02` a `1.0.03`) antes de hacer `npm pack`.
-2. O en la aplicación cliente, desinstala primero para limpiar la caché de npm:
-   ```bash
-   npm uninstall @genexus/gam-auth
-   npm install "D:\Proyectos\libreria_gam\genexus-gam-auth-1.0.03.tgz"
-   ```
+El tarball contiene solo `dist/`, `README.md`, `CHANGELOG.md`, `MIGRATION.md` y `package.json`. Podés comprobarlo con `npm pack --dry-run`.
+
+## Instalar en otra aplicación
+
+```bash
+npm install /ruta/a/eleduard-gam-auth-2.0.0.tgz
+```
+
+Para actualizar, subí la versión en `package.json` (semver: `2.0.1`, `2.1.0`, …) antes de `npm pack`. Si npm usa una copia en caché, desinstalá y volvé a instalar:
+
+```bash
+npm uninstall @eleduard/gam-auth
+npm install /ruta/a/eleduard-gam-auth-2.0.1.tgz
+```
