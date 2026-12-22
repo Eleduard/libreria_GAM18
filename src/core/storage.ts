@@ -1,56 +1,66 @@
-import { GamStorage } from './types';
+import type { GamStorage } from './types.js';
 
-/**
- * Adaptador de almacenamiento para navegadores web.
- * Utiliza sessionStorage como almacenamiento primario y sincroniza con localStorage
- * para tolerar redirecciones en nuevas pestañas o ventanas.
- */
-export class BrowserStorage implements GamStorage {
-  getItem(key: string): string | null {
-    if (typeof window === 'undefined') return null;
-    try {
-      const fromSession = window.sessionStorage.getItem(key);
-      if (fromSession) return fromSession;
-      return window.localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  }
+export type BrowserStorageKind = 'local' | 'session';
 
-  setItem(key: string, value: string): void {
-    if (typeof window === 'undefined') return;
-    try {
-      window.sessionStorage.setItem(key, value);
-    } catch {
-      // Ignorar si sessionStorage está deshabilitado
-    }
-    try {
-      window.localStorage.setItem(key, value);
-    } catch {
-      // Ignorar si localStorage está deshabilitado
-    }
-  }
+function isBrowser(): boolean {
+  return typeof window !== 'undefined' && typeof window.document !== 'undefined';
+}
 
-  removeItem(key: string): void {
-    if (typeof window === 'undefined') return;
-    try {
-      window.sessionStorage.removeItem(key);
-    } catch {
-      // Ignorar
-    }
-    try {
-      window.localStorage.removeItem(key);
-    } catch {
-      // Ignorar
-    }
+function getWebStorage(kind: BrowserStorageKind): Storage | null {
+  if (!isBrowser()) return null;
+  try {
+    return kind === 'local' ? window.localStorage : window.sessionStorage;
+  } catch {
+    // Acceso bloqueado (cookies deshabilitadas, iframes de terceros, etc.)
+    return null;
   }
 }
 
 /**
- * Adaptador en memoria para entornos Node.js, SSR (Next.js/Remix) o tests unitarios.
+ * Adaptador sobre `localStorage` o `sessionStorage`. Si el storage del navegador no está
+ * disponible, guarda en memoria para no romper la app.
  */
+export class BrowserStorage implements GamStorage {
+  private readonly fallback = new MemoryStorage();
+
+  constructor(private readonly kind: BrowserStorageKind = 'session') {}
+
+  getItem(key: string): string | null {
+    const storage = getWebStorage(this.kind);
+    if (!storage) return this.fallback.getItem(key);
+    try {
+      return storage.getItem(key);
+    } catch {
+      return this.fallback.getItem(key);
+    }
+  }
+
+  setItem(key: string, value: string): void {
+    const storage = getWebStorage(this.kind);
+    try {
+      if (storage) {
+        storage.setItem(key, value);
+        return;
+      }
+    } catch {
+      // cuota excedida o storage bloqueado → memoria
+    }
+    this.fallback.setItem(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.fallback.removeItem(key);
+    try {
+      getWebStorage(this.kind)?.removeItem(key);
+    } catch {
+      // ignorar
+    }
+  }
+}
+
+/** Almacenamiento en memoria: Node.js, SSR, tests o sesiones que no deben sobrevivir a una recarga. */
 export class MemoryStorage implements GamStorage {
-  private store = new Map<string, string>();
+  private readonly store = new Map<string, string>();
 
   getItem(key: string): string | null {
     return this.store.get(key) ?? null;
@@ -69,9 +79,16 @@ export class MemoryStorage implements GamStorage {
   }
 }
 
-export function getDefaultStorage(): GamStorage {
-  if (typeof window !== 'undefined' && (window.localStorage || window.sessionStorage)) {
-    return new BrowserStorage();
-  }
-  return new MemoryStorage();
+export type GamStorageOption = 'local' | 'session' | 'memory' | GamStorage;
+
+/** Resuelve una opción de almacenamiento a un adaptador concreto. */
+export function resolveStorage(option: GamStorageOption): GamStorage {
+  if (typeof option === 'object') return option;
+  if (option === 'memory' || !isBrowser()) return new MemoryStorage();
+  return new BrowserStorage(option);
+}
+
+/** Storage por defecto para transacciones PKCE: `sessionStorage` en el navegador, memoria fuera de él. */
+export function getDefaultTransactionStorage(): GamStorage {
+  return resolveStorage('session');
 }

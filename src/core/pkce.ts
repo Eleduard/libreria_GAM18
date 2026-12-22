@@ -1,71 +1,57 @@
 /**
- * Implementación universal de OAuth 2.0 PKCE (RFC 7636).
- * Compatible con navegadores modernos y Node.js 18+ sin dependencias externas.
+ * OAuth 2.0 PKCE (RFC 7636) sin dependencias: Web Crypto API (navegadores modernos y Node.js 18+).
  */
+import { GamAuthError } from './errors.js';
 
 function getCrypto(): Crypto {
-  if (typeof globalThis !== 'undefined' && globalThis.crypto) {
-    return globalThis.crypto;
+  const instance = globalThis.crypto;
+  if (!instance?.getRandomValues || !instance.subtle) {
+    throw new GamAuthError(
+      'config_error',
+      'No hay una Web Crypto API disponible. Se requiere Node.js 18+ o un navegador moderno en un contexto seguro (HTTPS o localhost).'
+    );
   }
-  if (typeof window !== 'undefined' && window.crypto) {
-    return window.crypto;
-  }
-  throw new Error(
-    'No se encontró una API Web Crypto disponible en el entorno actual. Se requiere Node.js 18+ o un navegador compatible.'
-  );
+  return instance;
 }
 
-function base64UrlEncode(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-
-  // Si existe Buffer de Node.js:
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64url');
-  }
-
-  // Fallback nativo navegador con btoa:
+export function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary)
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 /**
- * Genera un `code_verifier` de alta entropía (entre 43 y 128 caracteres).
+ * Cadena aleatoria base64url sin sesgo. 32 bytes → 43 caracteres (256 bits de entropía).
  */
-export function generateCodeVerifier(length = 64): string {
-  const clampedLength = Math.max(43, Math.min(128, length));
-  const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
-  const cryptoInstance = getCrypto();
-  const randomBytes = new Uint8Array(clampedLength);
-  cryptoInstance.getRandomValues(randomBytes);
-
-  let result = '';
-  for (let i = 0; i < clampedLength; i++) {
-    result += charset.charAt(randomBytes[i] % charset.length);
-  }
-  return result;
+export function generateRandomString(byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
+  getCrypto().getRandomValues(bytes);
+  return base64UrlEncode(bytes);
 }
 
 /**
- * Deriva el `code_challenge` calculando el hash SHA-256 del `code_verifier`
- * codificado en Base64URL sin relleno (método S256).
+ * Genera un `code_verifier` (RFC 7636 §4.1). Con `byteLength` entre 32 y 96 produce entre 43 y 128 caracteres.
  */
+export function generateCodeVerifier(byteLength = 32): string {
+  const clamped = Math.max(32, Math.min(96, Math.floor(byteLength)));
+  return generateRandomString(clamped);
+}
+
+/** `code_challenge` con método S256: BASE64URL(SHA256(verifier)). */
 export async function generateCodeChallenge(verifier: string): Promise<string> {
-  const cryptoInstance = getCrypto();
-  const encoder = new TextEncoder();
-  const data = encoder.encode(verifier);
-  const digest = await cryptoInstance.subtle.digest('SHA-256', data);
-  return base64UrlEncode(digest);
+  const digest = await getCrypto().subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64UrlEncode(new Uint8Array(digest));
 }
 
-/**
- * Genera un token `state` criptográfico para prevenir ataques CSRF en OAuth.
- */
-export function generateState(length = 32): string {
-  return generateCodeVerifier(length);
+/** Valor `state` anti-CSRF (RFC 6749 §10.12). */
+export function generateState(): string {
+  return generateRandomString(32);
+}
+
+/** Comparación en tiempo constante para valores como `state`. */
+export function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }

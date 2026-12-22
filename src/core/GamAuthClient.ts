@@ -1,435 +1,143 @@
-import {
-  GamAuthorizeUrlParams,
-  GamConfig,
-  GamEndpoints,
-  GamExecutionResult,
-  GamPkceSession,
-  GamStorage,
-  GamTokenExchangeParams,
-  GamTokenResponse,
-  GamUserInfo,
-} from './types';
-import { generateCodeChallenge, generateCodeVerifier, generateState } from './pkce';
-import { getDefaultStorage } from './storage';
-import { getGamConfigFromEnv } from './env';
+import { GamClientBase, isBrowserEnvironment, readCallbackParams } from './base.js';
+import { GamAuthError } from './errors.js';
+import { getDefaultTransactionStorage } from './storage.js';
+import type { GamAuthorizeOptions, GamCallbackResult, GamConfig, GamStorage, GamTransaction } from './types.js';
 
-const DEFAULT_ENDPOINTS: Required<GamEndpoints> = {
-  signin: '/oauth/gam/signin',
-  token: '/oauth/gam/access_token',
-  tokenV2: '/oauth/gam/v2.0/access_token',
-  userInfo: '/oauth/gam/userinfo',
-  userInfoV2: '/oauth/gam/v2.0/userinfo',
-};
+type TransactionMap = Record<string, GamTransaction>;
 
-const STORAGE_KEY_VERIFIER = 'gam_pkce_verifier';
-const STORAGE_KEY_STATE = 'gam_pkce_state';
-const STORAGE_KEY_CLIENT_ID = 'gam_pkce_client_id';
-const STORAGE_KEY_REDIRECT_URI = 'gam_pkce_redirect_uri';
-const STORAGE_KEY_TIMESTAMP = 'gam_pkce_timestamp';
+function isTransaction(value: unknown): value is GamTransaction {
+  if (typeof value !== 'object' || value === null) return false;
+  const tx = value as Record<string, unknown>;
+  return (
+    typeof tx.state === 'string' &&
+    typeof tx.verifier === 'string' &&
+    typeof tx.clientId === 'string' &&
+    typeof tx.redirectUri === 'string' &&
+    typeof tx.createdAt === 'number'
+  );
+}
 
 /**
- * Cliente principal agnóstico de autenticación para GeneXus Access Manager (GAM 18).
- * Funciona en navegadores web y en entornos Node.js (con Web Fetch nativo).
+ * Cliente público de GAM para navegadores (SPA): Authorization Code + PKCE, sin client secret.
+ *
+ * Creá una sola instancia por aplicación (a nivel de módulo) y compartila.
  */
-export class GamAuthClient {
-  private config: GamConfig;
-  private storage: GamStorage;
+export class GamAuthClient extends GamClientBase {
+  readonly redirectUri: string;
+  readonly storageKeyPrefix: string;
+  private readonly transactionStorage: GamStorage;
+  /** Callbacks en curso o resueltos, por `code` (un code solo puede canjearse una vez). */
+  private readonly callbacks = new Map<string, Promise<GamCallbackResult>>();
 
-  constructor(userConfig?: Partial<GamConfig>) {
-    const envConfig = getGamConfigFromEnv();
-    const mergedConfig: GamConfig = {
-      baseUrl: (userConfig?.baseUrl || envConfig.baseUrl || '').replace(/\/+$/, ''),
-      publicUrl: (userConfig?.publicUrl || envConfig.publicUrl || userConfig?.baseUrl || envConfig.baseUrl || '').replace(/\/+$/, ''),
-      clientId: userConfig?.clientId || envConfig.clientId || '',
-      clientSecret: userConfig?.clientSecret || envConfig.clientSecret,
-      redirectUri: userConfig?.redirectUri || envConfig.redirectUri || '',
-      scope: userConfig?.scope || envConfig.scope || 'gam_user_data+gam_user_roles',
-      endpoints: {
-        ...DEFAULT_ENDPOINTS,
-        ...(envConfig.endpoints || {}),
-        ...(userConfig?.endpoints || {}),
-      },
-      storage: userConfig?.storage || getDefaultStorage(),
-    };
-
-    this.config = mergedConfig;
-    this.storage = mergedConfig.storage || getDefaultStorage();
-  }
-
-  public getConfig(): Readonly<GamConfig> {
-    return { ...this.config };
-  }
-
-  public setConfig(patch: Partial<GamConfig>): void {
-    this.config = {
-      ...this.config,
-      ...patch,
-      baseUrl: patch.baseUrl ? patch.baseUrl.replace(/\/+$/, '') : this.config.baseUrl,
-      publicUrl: patch.publicUrl ? patch.publicUrl.replace(/\/+$/, '') : this.config.publicUrl,
-      endpoints: {
-        ...this.config.endpoints,
-        ...(patch.endpoints || {}),
-      },
-    };
-    if (patch.storage) {
-      this.storage = patch.storage;
+  constructor(config: GamConfig) {
+    if (config?.clientSecret && isBrowserEnvironment() && !config.dangerouslyAllowBrowserSecret) {
+      throw new GamAuthError(
+        'config_error',
+        'No configures "clientSecret" en el navegador: cualquier usuario puede leerlo. ' +
+          'Las SPA usan PKCE sin secret; para flujos con secret usá GamServerClient (@eleduard/gam-auth/server) en tu backend.'
+      );
     }
+    super(config, config?.clientSecret);
+
+    if (typeof config.redirectUri !== 'string' || config.redirectUri.trim() === '') {
+      throw new GamAuthError('config_error', 'Falta "redirectUri": la Callback URL registrada en la aplicación de GAM.');
+    }
+    this.redirectUri = config.redirectUri.trim();
+    this.storageKeyPrefix = config.storageKeyPrefix?.trim() || 'gam';
+    this.transactionStorage = config.transactionStorage ?? getDefaultTransactionStorage();
+  }
+
+  private get transactionKey(): string {
+    return `${this.storageKeyPrefix}:tx`;
   }
 
   /**
-   * Construye la URL de inicio de sesión con PKCE (RFC 7636) y almacena
-   * automáticamente el code_verifier y state para el retorno posterior.
+   * Prepara el login: genera y guarda la transacción PKCE y devuelve la URL de GAM a la que redirigir.
    */
-  public async buildAuthorizeUrl(
-    params?: Partial<GamAuthorizeUrlParams>
-  ): Promise<{ url: string; codeVerifier: string; state: string; codeChallenge: string }> {
-    const clientId = params?.clientId || this.config.clientId;
-    if (!clientId) {
-      throw new Error('GamAuthClient: Se requiere "clientId" para construir la URL de autorización.');
-    }
-
-    const redirectUri = params?.redirectUri || this.config.redirectUri;
-    if (!redirectUri) {
-      throw new Error('GamAuthClient: Se requiere "redirectUri" para la redirección de GAM.');
-    }
-
-    const scope = params?.scope || this.config.scope || 'gam_user_data+gam_user_roles';
-    const state = params?.state || generateState(32);
-    const codeVerifier = generateCodeVerifier(64);
-    const codeChallenge = params?.codeChallenge || (await generateCodeChallenge(codeVerifier));
-
-    // Guardar sesión PKCE en el storage configurado
-    await this.savePkceSession({
-      verifier: codeVerifier,
-      state,
-      clientId,
-      redirectUri,
-      publicUrl: this.config.publicUrl,
-      baseUrl: this.config.baseUrl,
-      createdAt: new Date().toISOString(),
-    });
-
-    const publicBase = (this.config.publicUrl || this.config.baseUrl).replace(/\/+$/, '');
-    const signinPath = this.config.endpoints?.signin || DEFAULT_ENDPOINTS.signin;
-
-    const authUrl = new URL(`${publicBase}${signinPath}`);
-    authUrl.searchParams.set('response_type', params?.responseType || 'code');
-    authUrl.searchParams.set('client_id', clientId);
-    authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set('code_challenge', codeChallenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('state', state);
-
-    if (scope) {
-      authUrl.searchParams.set('scope', scope);
-    }
-
-    if (params?.additionalParams) {
-      for (const [key, value] of Object.entries(params.additionalParams)) {
-        authUrl.searchParams.set(key, value);
-      }
-    }
-
-    return {
-      url: authUrl.toString(),
-      codeVerifier,
-      state,
-      codeChallenge,
-    };
+  async createAuthorizeUrl(options: GamAuthorizeOptions = {}): Promise<{ url: string; state: string }> {
+    const { url, transaction } = await this.prepareAuthorization(options, this.redirectUri);
+    const transactions = await this.readTransactions();
+    transactions[transaction.state] = transaction;
+    await this.writeTransactions(transactions);
+    return { url, state: transaction.state };
   }
 
   /**
-   * Resuelve el endpoint para enrutarlo transparentemente a través del proxy local (/api-gam)
-   * si se ejecuta en un navegador web, evitando así cualquier restricción de CORS.
+   * Procesa la URL de retorno de GAM: valida `state` y vigencia, canjea el código y devuelve los tokens.
+   * La transacción PKCE se elimina siempre, haya éxito o error.
+   * Es idempotente por `code`: llamadas repetidas (p. ej. React StrictMode) comparten el mismo resultado.
    */
-  public resolveProxyEndpoint(rawEndpoint: string): { url: string; headers: Record<string, string> } {
-    const headers: Record<string, string> = {};
-    let url = rawEndpoint;
-
-    if (typeof window !== 'undefined') {
-      if (rawEndpoint.startsWith('http://') || rawEndpoint.startsWith('https://')) {
-        try {
-          const parsed = new URL(rawEndpoint);
-          if (parsed.origin !== window.location.origin) {
-            url = `/api-gam${parsed.pathname}${parsed.search}`;
-            headers['x-gam-target'] = parsed.origin;
-          }
-        } catch {
-          // Si no es URL válida, mantener original
-        }
-      } else if (rawEndpoint.startsWith('/api-gam')) {
-        const target =
-          this.config.publicUrl ||
-          (typeof localStorage !== 'undefined' ? localStorage.getItem('gam_public_url') || '' : '');
-        if (target) {
-          try {
-            headers['x-gam-target'] = new URL(target).origin;
-          } catch {
-            // fallback
-          }
-        }
-      }
+  handleCallback(callbackUrl?: string | URL): Promise<GamCallbackResult> {
+    const href = callbackUrl !== undefined ? String(callbackUrl) : isBrowserEnvironment() ? window.location.href : undefined;
+    if (!href) {
+      return Promise.reject(new GamAuthError('config_error', 'handleCallback requiere la URL de retorno fuera del navegador.'));
     }
 
-    return { url, headers };
-  }
-
-  /**
-   * Canjea el authorization_code devuelto por GAM por un access_token usando PKCE (sin client_secret).
-   * Si no se especifica codeVerifier, lo recupera automáticamente del almacenamiento.
-   */
-  public async exchangeCodeForToken(
-    params: GamTokenExchangeParams
-  ): Promise<GamExecutionResult<GamTokenResponse>> {
-    const clientId = params.clientId || this.config.clientId;
-    const redirectUri = params.redirectUri || this.config.redirectUri || '';
-
-    // Recuperar code_verifier si no viene explícito
-    let verifier = params.codeVerifier;
-    if (!verifier) {
-      const stored = await this.getStoredPkceSession();
-      verifier = stored?.verifier || '';
+    const params = readCallbackParams(href);
+    if (params.code) {
+      const existing = this.callbacks.get(params.code);
+      if (existing) return existing;
     }
 
-    if (!verifier) {
-      return {
-        success: false,
-        endpoint: '',
-        rawError: {
-          name: 'MissingCodeVerifierError',
-          message: 'No se encontró el code_verifier en los parámetros ni en el almacenamiento local.',
-        },
-      };
-    }
+    const promise = (async (): Promise<GamCallbackResult> => {
+      const { transaction, hadAnyTransaction } = params.state
+        ? await this.takeTransaction(params.state)
+        : { transaction: null, hadAnyTransaction: false };
 
-    const tokenPath = this.config.endpoints?.token || DEFAULT_ENDPOINTS.token;
-    const rawEndpoint = params.endpointUrl || `${this.config.baseUrl}${tokenPath}`;
-    const { url: endpoint, headers: proxyHeaders } = this.resolveProxyEndpoint(rawEndpoint);
-
-    const bodyParams = new URLSearchParams();
-    bodyParams.append('grant_type', 'authorization_code');
-    bodyParams.append('client_id', clientId);
-    bodyParams.append('code', params.code);
-    bodyParams.append('redirect_uri', redirectUri);
-    bodyParams.append('code_verifier', verifier);
-
-    // Si se configuró clientSecret (por ejemplo en un backend Node.js confidencial):
-    const secret = params.clientSecret || this.config.clientSecret;
-    if (secret) {
-      bodyParams.append('client_secret', secret);
-    }
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          ...proxyHeaders,
-        },
-        body: bodyParams.toString(),
+      const validated = this.validateCallback(params, transaction, { hadAnyTransaction });
+      const tokens = await this.exchangeCode({
+        code: validated.code,
+        codeVerifier: validated.transaction.verifier,
+        redirectUri: validated.transaction.redirectUri,
       });
+      return { tokens, ...(validated.transaction.returnTo !== undefined ? { returnTo: validated.transaction.returnTo } : {}) };
+    })();
 
-      const responseText = await response.text();
-      let responseData: any;
-      try {
-        responseData = JSON.parse(responseText);
-      } catch {
-        responseData = { rawResponse: responseText };
-      }
-
-      const isSuccess = response.ok && !responseData?.error && !responseData?.Code;
-
-      return {
-        success: isSuccess,
-        status: response.status,
-        statusText: response.statusText,
-        endpoint,
-        data: responseData as GamTokenResponse,
-      };
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      const isNetwork =
-        err instanceof TypeError ||
-        errorMessage.includes('Failed to fetch') ||
-        errorMessage.includes('NetworkError');
-
-      return {
-        success: false,
-        endpoint,
-        isNetworkError: isNetwork,
-        rawError: {
-          name: err instanceof Error ? err.name : 'UnknownError',
-          message: errorMessage,
-        },
-      };
-    }
+    if (params.code) this.callbacks.set(params.code, promise);
+    return promise;
   }
 
-  /**
-   * Obtiene la información del usuario autenticado consultando el endpoint /userinfo con el Bearer token.
-   */
-  public async getUserInfo(
-    accessToken: string,
-    options?: { endpointUrl?: string }
-  ): Promise<GamExecutionResult<GamUserInfo>> {
-    const userInfoPath = this.config.endpoints?.userInfo || DEFAULT_ENDPOINTS.userInfo;
-    const rawEndpoint = options?.endpointUrl || `${this.config.baseUrl}${userInfoPath}`;
-    const { url: endpoint, headers: proxyHeaders } = this.resolveProxyEndpoint(rawEndpoint);
+  /** Elimina todas las transacciones PKCE pendientes. */
+  async clearTransactions(): Promise<void> {
+    await this.transactionStorage.removeItem(this.transactionKey);
+  }
 
+  /** Obtiene y elimina la transacción de `state`, descartando también las vencidas. */
+  private async takeTransaction(state: string): Promise<{ transaction: GamTransaction | null; hadAnyTransaction: boolean }> {
+    const transactions = await this.readTransactions();
+    const hadAnyTransaction = Object.keys(transactions).length > 0;
+    const transaction = Object.prototype.hasOwnProperty.call(transactions, state) ? transactions[state] ?? null : null;
+    delete transactions[state];
+    await this.writeTransactions(transactions);
+    return { transaction, hadAnyTransaction };
+  }
+
+  private async readTransactions(): Promise<TransactionMap> {
+    const raw = await this.transactionStorage.getItem(this.transactionKey);
+    if (!raw) return {};
     try {
-      const response = await fetch(endpoint, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization': `Bearer ${accessToken}`,
-          ...proxyHeaders,
-        },
-      });
-
-      const responseText = await response.text();
-      let responseData: any;
-      try {
-        responseData = JSON.parse(responseText);
-      } catch {
-        responseData = { rawResponse: responseText };
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== 'object' || parsed === null) return {};
+      const result: TransactionMap = {};
+      for (const [state, tx] of Object.entries(parsed)) {
+        if (isTransaction(tx) && tx.state === state) result[state] = tx;
       }
-
-      // Normalizar atributos de usuario para garantizar compatibilidad total
-      // GeneXus GAM retorna 'username' de forma nativa
-      let normalizedData: GamUserInfo | undefined;
-      if (responseData && typeof responseData === 'object' && !Array.isArray(responseData)) {
-        const resolvedUsername =
-          responseData.username ||
-          responseData.user_name ||
-          responseData.user ||
-          undefined;
-
-        normalizedData = {
-          ...responseData,
-          username: resolvedUsername,
-          user_name: resolvedUsername,
-        };
-      } else {
-        normalizedData = responseData as GamUserInfo;
-      }
-
-      return {
-        success: response.ok,
-        status: response.status,
-        statusText: response.statusText,
-        endpoint,
-        data: normalizedData,
-      };
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      return {
-        success: false,
-        endpoint,
-        rawError: {
-          name: err instanceof Error ? err.name : 'UnknownError',
-          message: errorMessage,
-        },
-      };
+      return result;
+    } catch {
+      return {};
     }
   }
 
-  /**
-   * Renueva el access_token utilizando el refresh_token provisto por GAM.
-   */
-  public async refreshAccessToken(
-    refreshToken: string,
-    options?: { endpointUrl?: string }
-  ): Promise<GamExecutionResult<GamTokenResponse>> {
-    const tokenPath = this.config.endpoints?.token || DEFAULT_ENDPOINTS.token;
-    const rawEndpoint = options?.endpointUrl || `${this.config.baseUrl}${tokenPath}`;
-    const { url: endpoint, headers: proxyHeaders } = this.resolveProxyEndpoint(rawEndpoint);
-
-    const bodyParams = new URLSearchParams();
-    bodyParams.append('grant_type', 'refresh_token');
-    bodyParams.append('client_id', this.config.clientId);
-    bodyParams.append('refresh_token', refreshToken);
-
-    if (this.config.clientSecret) {
-      bodyParams.append('client_secret', this.config.clientSecret);
+  private async writeTransactions(transactions: TransactionMap): Promise<void> {
+    const now = Date.now();
+    // Las transacciones vencidas se conservan un TTL extra para poder informar "expirado" en vez de "CSRF".
+    const alive = Object.fromEntries(
+      Object.entries(transactions).filter(([, tx]) => now - tx.createdAt <= this.transactionTtlMs * 2)
+    );
+    if (Object.keys(alive).length === 0) {
+      await this.transactionStorage.removeItem(this.transactionKey);
+    } else {
+      await this.transactionStorage.setItem(this.transactionKey, JSON.stringify(alive));
     }
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          ...proxyHeaders,
-        },
-        body: bodyParams.toString(),
-      });
-
-      const responseText = await response.text();
-      let responseData: any;
-      try {
-        responseData = JSON.parse(responseText);
-      } catch {
-        responseData = { rawResponse: responseText };
-      }
-
-      return {
-        success: response.ok,
-        status: response.status,
-        statusText: response.statusText,
-        endpoint,
-        data: responseData as GamTokenResponse,
-      };
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      return {
-        success: false,
-        endpoint,
-        rawError: {
-          name: err instanceof Error ? err.name : 'UnknownError',
-          message: errorMessage,
-        },
-      };
-    }
-  }
-
-  public async savePkceSession(session: GamPkceSession): Promise<void> {
-    await this.storage.setItem(STORAGE_KEY_VERIFIER, session.verifier);
-    await this.storage.setItem(STORAGE_KEY_STATE, session.state);
-    await this.storage.setItem(STORAGE_KEY_CLIENT_ID, session.clientId);
-    await this.storage.setItem(STORAGE_KEY_REDIRECT_URI, session.redirectUri);
-    if (session.publicUrl) await this.storage.setItem('gam_pkce_public_url', session.publicUrl);
-    if (session.baseUrl) await this.storage.setItem('gam_pkce_base_url', session.baseUrl);
-    await this.storage.setItem(STORAGE_KEY_TIMESTAMP, session.createdAt);
-  }
-
-  public async getStoredPkceSession(): Promise<GamPkceSession | null> {
-    const verifier = await this.storage.getItem(STORAGE_KEY_VERIFIER);
-    const state = await this.storage.getItem(STORAGE_KEY_STATE);
-    const clientId = await this.storage.getItem(STORAGE_KEY_CLIENT_ID);
-    const redirectUri = await this.storage.getItem(STORAGE_KEY_REDIRECT_URI);
-    const publicUrl = await this.storage.getItem('gam_pkce_public_url');
-    const baseUrl = await this.storage.getItem('gam_pkce_base_url');
-    const createdAt = await this.storage.getItem(STORAGE_KEY_TIMESTAMP);
-
-    if (!verifier) return null;
-
-    return {
-      verifier,
-      state: state || '',
-      clientId: clientId || this.config.clientId,
-      redirectUri: redirectUri || this.config.redirectUri || '',
-      publicUrl: publicUrl || this.config.publicUrl,
-      baseUrl: baseUrl || this.config.baseUrl,
-      createdAt: createdAt || new Date().toISOString(),
-    };
-  }
-
-  public async clearPkceSession(): Promise<void> {
-    await this.storage.removeItem(STORAGE_KEY_VERIFIER);
-    await this.storage.removeItem(STORAGE_KEY_STATE);
-    await this.storage.removeItem(STORAGE_KEY_CLIENT_ID);
-    await this.storage.removeItem(STORAGE_KEY_REDIRECT_URI);
-    await this.storage.removeItem('gam_pkce_public_url');
-    await this.storage.removeItem('gam_pkce_base_url');
-    await this.storage.removeItem(STORAGE_KEY_TIMESTAMP);
   }
 }
