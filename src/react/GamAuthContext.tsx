@@ -1,275 +1,326 @@
-import React, {
-  createContext,
-  useContext,
-  useState,
-  useEffect,
-  useCallback,
-  useMemo,
-  ReactNode,
-} from 'react';
-import { GamAuthClient } from '../core/GamAuthClient';
-import {
-  GamAuthorizeUrlParams,
-  GamConfig,
-  GamExecutionResult,
-  GamTokenResponse,
-  GamUserInfo,
-} from '../core/types';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { GamAuthClient } from '../core/GamAuthClient.js';
+import { GamAuthError, toGamAuthError } from '../core/errors.js';
+import { resolveStorage, type GamStorageOption } from '../core/storage.js';
+import type { GamAuthorizeOptions, GamConfig, GamTokenSet, GamUserInfo } from '../core/types.js';
+
+export type GamLoginOptions = GamAuthorizeOptions;
+
+export interface GamLogoutOptions {
+  /** Además de la sesión local, cierra la sesión SSO de GAM (redirige a `/oauth/gam/signout`). */
+  federated?: boolean;
+  /** URL a la que GAM vuelve tras el logout federado. Default: el origin de la app. */
+  returnTo?: string;
+}
+
+export interface GamRedirectCallbackResult {
+  tokens: GamTokenSet;
+  /** `null` si `fetchUserInfo` es false o si /userinfo falló. */
+  user: GamUserInfo | null;
+  returnTo?: string;
+}
 
 export interface GamAuthContextValue {
   client: GamAuthClient;
-  isAuthenticated: boolean;
+  /** true mientras se restaura la sesión guardada o se procesa un callback. */
   isLoading: boolean;
+  /** true mientras se renueva el access token (no bloquea la UI). */
+  isRefreshing: boolean;
+  /** Hay sesión utilizable: access token vigente, o vencido pero renovable con refresh token. */
+  isAuthenticated: boolean;
   user: GamUserInfo | null;
-  tokens: GamTokenResponse | null;
-  error: string | null;
-  loginWithRedirect: (params?: Partial<GamAuthorizeUrlParams>, openInNewTab?: boolean) => Promise<void>;
-  handleRedirectCallback: (customUrl?: string) => Promise<{
-    tokenResult: GamExecutionResult<GamTokenResponse>;
-    userResult?: GamExecutionResult<GamUserInfo>;
-  }>;
-  logout: () => Promise<void>;
+  tokens: GamTokenSet | null;
+  error: GamAuthError | null;
+  /** Redirige al login de GAM (Authorization Code + PKCE). */
+  loginWithRedirect: (options?: GamLoginOptions) => Promise<void>;
+  /** Procesa la URL de retorno de GAM. Idempotente: seguro con React StrictMode. */
+  handleRedirectCallback: (url?: string) => Promise<GamRedirectCallbackResult>;
+  /** Devuelve un access token vigente, renovándolo si está por vencer. `null` si no hay sesión. */
+  getAccessToken: () => Promise<string | null>;
+  /** Fuerza la renovación con el refresh token. */
   refreshSession: () => Promise<boolean>;
+  logout: (options?: GamLogoutOptions) => Promise<void>;
+  clearError: () => void;
+}
+
+export interface GamAuthProviderProps {
+  children?: ReactNode;
+  /** Cliente creado a nivel de módulo (recomendado). */
+  client?: GamAuthClient;
+  /** Alternativa a `client`: se usa una sola vez para crear el cliente. */
+  config?: GamConfig;
+  /** Dónde guardar la sesión (tokens + usuario). Default: `'local'` (localStorage). */
+  tokenStorage?: GamStorageOption;
+  /** Consultar /userinfo tras el login. Default: true. */
+  fetchUserInfo?: boolean;
+  /** Margen para renovar el token antes de que venza. Default: 60 segundos. */
+  refreshLeewaySeconds?: number;
+}
+
+interface StoredSession {
+  version: 1;
+  tokens: GamTokenSet;
+  user: GamUserInfo | null;
+}
+
+const MAX_TIMEOUT_MS = 2_147_000_000;
+const MIN_REFRESH_DELAY_MS = 10_000;
+
+function parseSession(raw: string | null | undefined): StoredSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredSession> | null;
+    if (!parsed || parsed.version !== 1 || typeof parsed.tokens?.accessToken !== 'string') return null;
+    return { version: 1, tokens: parsed.tokens, user: parsed.user ?? null };
+  } catch {
+    return null;
+  }
 }
 
 const GamAuthContext = createContext<GamAuthContextValue | null>(null);
 
-export interface GamAuthProviderProps {
-  children: ReactNode;
-  config?: Partial<GamConfig>;
-  client?: GamAuthClient;
-  /** Si es true, sincroniza sesión con localStorage para persistir entre recargas */
-  persistSession?: boolean;
-}
-
-const STORAGE_SESSION_TOKEN = 'gam_access_token';
-const STORAGE_SESSION_USER = 'gam_user_info';
-const STORAGE_SESSION_REFRESH = 'gam_refresh_token';
-
-export const GamAuthProvider: React.FC<GamAuthProviderProps> = ({
+export function GamAuthProvider({
   children,
-  config,
   client: providedClient,
-  persistSession = true,
-}) => {
-  const client = useMemo(() => {
-    return providedClient || new GamAuthClient(config);
-  }, [providedClient, config]);
+  config,
+  tokenStorage = 'local',
+  fetchUserInfo = true,
+  refreshLeewaySeconds = 60,
+}: GamAuthProviderProps) {
+  const [client] = useState<GamAuthClient>(() => {
+    if (providedClient) return providedClient;
+    if (!config) throw new GamAuthError('config_error', 'GamAuthProvider requiere la prop "client" o "config".');
+    return new GamAuthClient(config);
+  });
+  const [store] = useState(() => resolveStorage(tokenStorage));
+  const sessionKey = `${client.storageKeyPrefix}:session`;
+  const leewayMs = Math.max(0, refreshLeewaySeconds) * 1000;
 
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [tokens, setTokens] = useState<GamTokenResponse | null>(null);
-  const [user, setUser] = useState<GamUserInfo | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [session, setSession] = useState<StoredSession | null>(null);
+  const sessionRef = useRef<StoredSession | null>(null);
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [pendingCallbacks, setPendingCallbacks] = useState(0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [error, setError] = useState<GamAuthError | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const refreshPromise = useRef<Promise<boolean> | null>(null);
+  const callbackPromises = useRef(new Map<string, Promise<GamRedirectCallbackResult>>());
 
-  // Inicializar sesión desde almacenamiento si está disponible
-  useEffect(() => {
-    const init = async () => {
+  const applySession = useCallback(
+    async (next: StoredSession | null) => {
+      sessionRef.current = next;
+      setSession(next);
+      setNow(Date.now());
       try {
-        if (persistSession && typeof window !== 'undefined') {
-          const savedToken = localStorage.getItem(STORAGE_SESSION_TOKEN);
-          const savedUser = localStorage.getItem(STORAGE_SESSION_USER);
-          const savedRefresh = localStorage.getItem(STORAGE_SESSION_REFRESH);
-
-          if (savedToken) {
-            setTokens({
-              access_token: savedToken,
-              refresh_token: savedRefresh || undefined,
-            });
-            if (savedUser) {
-              try {
-                setUser(JSON.parse(savedUser));
-              } catch {
-                // Ignorar parse error
-              }
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Error al inicializar sesión de GAM:', err);
-      } finally {
-        setIsLoading(false);
+        if (next) await store.setItem(sessionKey, JSON.stringify(next));
+        else await store.removeItem(sessionKey);
+      } catch {
+        // Si el storage falla la sesión sigue en memoria.
       }
-    };
+    },
+    [store, sessionKey]
+  );
 
-    init();
-  }, [persistSession]);
+  // Restaurar la sesión guardada.
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const restored = parseSession(await store.getItem(sessionKey));
+        if (active && restored && !sessionRef.current) {
+          sessionRef.current = restored;
+          setSession(restored);
+          setNow(Date.now());
+        }
+      } catch {
+        // storage ilegible: se empieza sin sesión
+      } finally {
+        if (active) setIsInitializing(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [store, sessionKey]);
+
+  // Sincronizar login/logout entre pestañas (solo localStorage emite el evento "storage").
+  useEffect(() => {
+    if (tokenStorage !== 'local' || typeof window === 'undefined') return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== sessionKey && event.key !== null) return;
+      const next = event.key === null ? null : parseSession(event.newValue);
+      sessionRef.current = next;
+      setSession(next);
+      setNow(Date.now());
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [tokenStorage, sessionKey]);
+
+  const refreshSession = useCallback((): Promise<boolean> => {
+    if (refreshPromise.current) return refreshPromise.current;
+    const current = sessionRef.current;
+    const refreshToken = current?.tokens.refreshToken;
+    if (!current || !refreshToken) return Promise.resolve(false);
+
+    const promise = (async () => {
+      setIsRefreshing(true);
+      try {
+        const tokens = await client.refreshToken(refreshToken);
+        if (sessionRef.current !== current) return false; // hubo logout u otro login mientras tanto
+        await applySession({ ...current, tokens });
+        return true;
+      } catch (err) {
+        const gamError = toGamAuthError(err);
+        const rejected =
+          gamError.code === 'idp_error' ||
+          (gamError.code === 'http_error' && (gamError.status === 400 || gamError.status === 401));
+        if (rejected && sessionRef.current === current) await applySession(null);
+        setError(gamError);
+        return false;
+      } finally {
+        setIsRefreshing(false);
+        refreshPromise.current = null;
+      }
+    })();
+    refreshPromise.current = promise;
+    return promise;
+  }, [client, applySession]);
+
+  // Renovación proactiva antes del vencimiento (o marcar como vencida si no hay refresh token).
+  useEffect(() => {
+    const expiresAt = session?.tokens.expiresAt;
+    if (!session || expiresAt === undefined) return;
+    const canRefresh = Boolean(session.tokens.refreshToken);
+    const target = canRefresh ? expiresAt - leewayMs : expiresAt;
+    const delay = Math.min(Math.max(target - Date.now(), canRefresh ? MIN_REFRESH_DELAY_MS : 0), MAX_TIMEOUT_MS);
+    const id = setTimeout(() => {
+      if (canRefresh) void refreshSession();
+      else setNow(Date.now());
+    }, delay);
+    return () => clearTimeout(id);
+  }, [session, leewayMs, refreshSession]);
+
+  const getAccessToken = useCallback(async (): Promise<string | null> => {
+    const current = sessionRef.current;
+    if (!current) return null;
+    const { accessToken, expiresAt, refreshToken } = current.tokens;
+    if (expiresAt === undefined || expiresAt - Date.now() > leewayMs) return accessToken;
+    if (refreshToken) {
+      const ok = await refreshSession();
+      return ok ? (sessionRef.current?.tokens.accessToken ?? null) : null;
+    }
+    return expiresAt > Date.now() ? accessToken : null;
+  }, [leewayMs, refreshSession]);
 
   const loginWithRedirect = useCallback(
-    async (params?: Partial<GamAuthorizeUrlParams>, openInNewTab = false) => {
+    async (options: GamLoginOptions = {}) => {
       setError(null);
       try {
-        const { url } = await client.buildAuthorizeUrl(params);
-        if (openInNewTab && typeof window !== 'undefined') {
-          window.open(url, '_blank');
-        } else if (typeof window !== 'undefined') {
-          window.location.href = url;
-        }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        throw err;
+        const { url } = await client.createAuthorizeUrl(options);
+        window.location.assign(url);
+      } catch (err) {
+        const gamError = toGamAuthError(err, 'config_error');
+        setError(gamError);
+        throw gamError;
       }
     },
     [client]
   );
 
   const handleRedirectCallback = useCallback(
-    async (customUrl?: string) => {
-      setIsLoading(true);
-      setError(null);
+    (url?: string): Promise<GamRedirectCallbackResult> => {
+      const href = url ?? (typeof window !== 'undefined' ? window.location.href : '');
+      const cached = callbackPromises.current.get(href);
+      if (cached) return cached;
 
-      const targetUrl = customUrl || (typeof window !== 'undefined' ? window.location.href : '');
-      const parsed = new URL(targetUrl, 'http://localhost');
-      const code = parsed.searchParams.get('code');
-      const state = parsed.searchParams.get('state');
-      const errorParam = parsed.searchParams.get('error');
-      const errorDesc = parsed.searchParams.get('error_description');
-
-      if (errorParam) {
-        const msg = `GAM Error: ${errorParam} - ${errorDesc || ''}`;
-        setError(msg);
-        setIsLoading(false);
-        throw new Error(msg);
-      }
-
-      if (!code) {
-        const msg = 'No se encontró el parámetro "code" en la URL de retorno.';
-        setError(msg);
-        setIsLoading(false);
-        throw new Error(msg);
-      }
-
-      const storedSession = await client.getStoredPkceSession();
-      if (storedSession?.state && state && storedSession.state !== state) {
-        const msg = `Discrepancia en el parámetro 'state'. Posible ataque CSRF.`;
-        setError(msg);
-        setIsLoading(false);
-        throw new Error(msg);
-      }
-
-      // 1. Canjear código por tokens usando PKCE
-      const tokenResult = await client.exchangeCodeForToken({
-        code,
-        codeVerifier: storedSession?.verifier || '',
-        redirectUri: storedSession?.redirectUri,
-        clientId: storedSession?.clientId,
-      });
-
-      if (!tokenResult.success || !tokenResult.data?.access_token) {
-        const errorMsg =
-          tokenResult.data && typeof tokenResult.data === 'object' && 'Message' in tokenResult.data
-            ? String((tokenResult.data as any).Message)
-            : tokenResult.rawError?.message || 'Error al canjear el código de autorización.';
-        setError(errorMsg);
-        setIsLoading(false);
-        return { tokenResult };
-      }
-
-      const tokenData = tokenResult.data;
-      setTokens(tokenData);
-
-      if (persistSession && typeof window !== 'undefined') {
-        localStorage.setItem(STORAGE_SESSION_TOKEN, tokenData.access_token);
-        if (tokenData.refresh_token) {
-          localStorage.setItem(STORAGE_SESSION_REFRESH, tokenData.refresh_token);
-        }
-      }
-
-      // 2. Consultar UserInfo
-      let userResult: GamExecutionResult<GamUserInfo> | undefined;
-      try {
-        userResult = await client.getUserInfo(tokenData.access_token);
-        if (userResult.success && userResult.data) {
-          setUser(userResult.data);
-          if (persistSession && typeof window !== 'undefined') {
-            localStorage.setItem(STORAGE_SESSION_USER, JSON.stringify(userResult.data));
+      const promise = (async () => {
+        setPendingCallbacks((count) => count + 1);
+        setError(null);
+        try {
+          const { tokens, returnTo } = await client.handleCallback(href || undefined);
+          let user: GamUserInfo | null = null;
+          if (fetchUserInfo) {
+            try {
+              user = await client.getUserInfo(tokens.accessToken);
+            } catch {
+              user = null; // el login es válido aunque /userinfo falle
+            }
           }
+          await applySession({ version: 1, tokens, user });
+          return { tokens, user, ...(returnTo !== undefined ? { returnTo } : {}) };
+        } catch (err) {
+          const gamError = toGamAuthError(err);
+          setError(gamError);
+          throw gamError;
+        } finally {
+          setPendingCallbacks((count) => count - 1);
         }
-      } catch (err) {
-        console.warn('Advertencia al consultar /userinfo:', err);
-      }
-
-      // Limpiar datos temporales de PKCE
-      await client.clearPkceSession();
-
-      setIsLoading(false);
-      return { tokenResult, userResult };
+      })();
+      callbackPromises.current.set(href, promise);
+      return promise;
     },
-    [client, persistSession]
+    [client, fetchUserInfo, applySession]
   );
 
-  const logout = useCallback(async () => {
-    setTokens(null);
-    setUser(null);
-    setError(null);
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem(STORAGE_SESSION_TOKEN);
-      localStorage.removeItem(STORAGE_SESSION_USER);
-      localStorage.removeItem(STORAGE_SESSION_REFRESH);
-    }
-    await client.clearPkceSession();
-  }, [client]);
-
-  const refreshSession = useCallback(async (): Promise<boolean> => {
-    if (!tokens?.refresh_token) return false;
-    setIsLoading(true);
-    try {
-      const res = await client.refreshAccessToken(tokens.refresh_token);
-      if (res.success && res.data?.access_token) {
-        const refreshedToken = res.data;
-        setTokens((prev) => ({
-          ...(prev || {}),
-          ...refreshedToken,
-          access_token: refreshedToken.access_token,
-        }));
-        if (persistSession && typeof window !== 'undefined') {
-          localStorage.setItem(STORAGE_SESSION_TOKEN, res.data.access_token);
-          if (res.data.refresh_token) {
-            localStorage.setItem(STORAGE_SESSION_REFRESH, res.data.refresh_token);
-          }
-        }
-        return true;
+  const logout = useCallback(
+    async ({ federated = false, returnTo }: GamLogoutOptions = {}) => {
+      const accessToken = sessionRef.current?.tokens.accessToken;
+      await applySession(null);
+      setError(null);
+      await client.clearTransactions();
+      if (federated && typeof window !== 'undefined') {
+        window.location.assign(
+          client.buildLogoutUrl({ postLogoutRedirectUri: returnTo ?? window.location.origin, accessToken })
+        );
       }
-      return false;
-    } catch {
-      return false;
-    } finally {
-      setIsLoading(false);
-    }
-  }, [client, tokens?.refresh_token, persistSession]);
+    },
+    [client, applySession]
+  );
+
+  const clearError = useCallback(() => setError(null), []);
 
   const value = useMemo<GamAuthContextValue>(() => {
+    const tokens = session?.tokens ?? null;
+    const expired = tokens?.expiresAt !== undefined && tokens.expiresAt <= now;
     return {
       client,
-      isAuthenticated: !!tokens?.access_token,
-      isLoading,
-      user,
+      isLoading: isInitializing || pendingCallbacks > 0,
+      isRefreshing,
+      isAuthenticated: Boolean(tokens) && (!expired || Boolean(tokens?.refreshToken)),
+      user: session?.user ?? null,
       tokens,
       error,
       loginWithRedirect,
       handleRedirectCallback,
-      logout,
+      getAccessToken,
       refreshSession,
+      logout,
+      clearError,
     };
   }, [
     client,
-    tokens,
-    isLoading,
-    user,
+    session,
+    now,
+    isInitializing,
+    pendingCallbacks,
+    isRefreshing,
     error,
     loginWithRedirect,
     handleRedirectCallback,
-    logout,
+    getAccessToken,
     refreshSession,
+    logout,
+    clearError,
   ]);
 
   return <GamAuthContext.Provider value={value}>{children}</GamAuthContext.Provider>;
-};
+}
 
 export function useGamAuth(): GamAuthContextValue {
-  const ctx = useContext(GamAuthContext);
-  if (!ctx) {
-    throw new Error('useGamAuth debe utilizarse dentro de un <GamAuthProvider>');
+  const context = useContext(GamAuthContext);
+  if (!context) {
+    throw new Error('useGamAuth debe usarse dentro de <GamAuthProvider>.');
   }
-  return ctx;
+  return context;
 }
