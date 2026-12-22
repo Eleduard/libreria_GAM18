@@ -1,136 +1,164 @@
-# @genexus/gam-auth
+# @eleduard/gam-auth
 
-> Librería de autenticación OAuth 2.0 + PKCE (RFC 7636) para **GeneXus Access Manager (GAM 18)**.
+> Autenticación OAuth 2.0 + PKCE (RFC 7636) para **GeneXus Access Manager (GAM 18)**, en el navegador, en React y en Node.js.
 
-`@genexus/gam-auth` permite integrar inicios de sesión seguros con GeneXus GAM en aplicaciones web modernas y backends sin exponer secretos de cliente (*client_secret*) en el navegador.
+- **Frontend (SPA):** `clientId` + PKCE, **sin client secret**. Es el flujo que GAM recomienda para apps que corren en el navegador.
+- **Backend (Node.js):** cliente confidencial con `clientId` + `clientSecret`: Authorization Code + PKCE + secret y *password grant*.
+- **React:** `<GamAuthProvider>`, `useGamAuth()` y `<GamCallback>`, con persistencia, expiración y renovación de tokens.
+- **Sin dependencias** en runtime (Web Crypto + Fetch nativos). React es una *peer dependency* opcional.
+- **Configuración explícita:** la librería no lee variables de entorno. Cada app pasa la suya.
 
----
-
-## 🎯 ¿Para qué lenguajes y entornos está diseñada?
-
-- **Lenguajes:** TypeScript (con tipado estricto al 100%) y JavaScript moderno (ES Modules).
-- **Frontends (SPAs):** React (incluye Context & Hooks oficiales), Vue, Svelte, Angular y Vanilla JS.
-- **Backends & Runtimes:** Node.js 18+, Bun, Deno (con Fetch API nativo).
-- **Compatibilidad GAM:** GeneXus 18 (flujo Web IDP con PKCE y servicios REST v2.0).
-
----
-
-## ✨ Características Principales
-
-- 🛡️ **Seguridad PKCE Nativa (RFC 7636):** Genera automáticamente `code_verifier` (criptográficamente seguro), desafío `code_challenge` en formato S256 (SHA-256) y token `state` anti-CSRF.
-- 📦 **Cero dependencias pesadas:** Construida sobre la Web Crypto API nativa de los navegadores y Node.js.
-- ⚛️ **Soporte Oficial para React:** Incluye `<GamAuthProvider>` y el hook `useGamAuth()` para gestionar estado, tokens, datos del usuario (`username`) y cierre de sesión en una línea.
-- 🔄 **Normalización Automática:** Garantiza compatibilidad transparente entre `username` nativo de GAM y el alias `user_name`.
-- 🚪 **Logout Dual:** Soporta tanto el cierre de sesión local de la SPA como el cierre de sesión federado (Single Sign-Out) para invalidar cookies centrales en GAM.
+| Import | Entorno | Contenido |
+| :--- | :--- | :--- |
+| `@eleduard/gam-auth` | Navegador y Node | `GamAuthClient` (PKCE), errores, storage, helpers |
+| `@eleduard/gam-auth/react` | React 18+ | `GamAuthProvider`, `useGamAuth`, `GamCallback` |
+| `@eleduard/gam-auth/server` | Solo Node.js | `GamServerClient` (client secret), `getGamServerConfigFromEnv` |
 
 ---
 
-## 🚀 Instalación
+## Instalación
 
 ```bash
-npm install @genexus/gam-auth
+npm install ./eleduard-gam-auth-2.0.0.tgz
 ```
 
-*(O instalando el paquete local empaquetado: `npm install ./genexus-gam-auth-1.0.03.tgz`)*
+Para generar el `.tgz`, ver [Compilación y empaquetado](./docs/compilacion-empaquetado.md).
 
 ---
 
-## ⚡ Inicio Rápido en React
+## ¿Dónde va el client secret?
+
+| Dónde corre el código | Credenciales | Flujo | Módulo |
+| :--- | :--- | :--- | :--- |
+| Navegador (React, Vue, JS) | `clientId` | Authorization Code + PKCE | `@eleduard/gam-auth` / `/react` |
+| Servidor Node (API, BFF) | `clientId` + `clientSecret` | Authorization Code + PKCE + secret, password grant | `@eleduard/gam-auth/server` |
+
+Todo lo que llega al navegador (código, variables `VITE_*`, respuestas de red) lo puede leer cualquier usuario con F12. Por eso `GamAuthClient` **lanza un error si recibe `clientSecret` en el navegador**, y `GamServerClient` no se puede instanciar en el navegador. Si tu frontend necesita un flujo con secret, por ejemplo un formulario de login propio, que llame a tu backend (ver [Node.js / backend](./docs/node-backend.md)).
+
+---
+
+## Inicio rápido: React
 
 ```tsx
-import React from 'react';
-import { GamAuthProvider, useGamAuth } from '@genexus/gam-auth';
+// src/auth.ts — una única instancia para toda la app
+import { GamAuthClient, getGamConfigFromEnv } from '@eleduard/gam-auth';
 
-// 1. Envolver la aplicación en el Provider
-export function App() {
-  return (
-    <GamAuthProvider
-      config={{
-        clientId: 'TU_CLIENT_ID',
-        baseUrl: 'http://<servidor:puerto>/<directorio_virtual>',
-        redirectUri: `${window.location.origin}/oauth/gam/callback`,
-      }}
-    >
-      <PanelPrincipal />
-    </GamAuthProvider>
-  );
-}
-
-// 2. Usar la sesión en cualquier componente
-function PanelPrincipal() {
-  const { user, isAuthenticated, loginWithRedirect, logout } = useGamAuth();
-
-  if (isAuthenticated && user) {
-    return (
-      <div>
-        <h1>¡Bienvenido, {user.first_name || user.username}!</h1>
-        <p>Email: {user.email}</p>
-        <button onClick={logout}>Cerrar Sesión</button>
-      </div>
-    );
-  }
-
-  return (
-    <button onClick={() => loginWithRedirect()}>
-      Iniciar Sesión con GeneXus GAM
-    </button>
-  );
-}
-```
-
----
-
-## ⚡ Inicio Rápido Agnóstico (Vanilla JS / TypeScript / Node.js)
-
-```typescript
-import { GamAuthClient } from '@genexus/gam-auth';
-
-const client = new GamAuthClient({
+export const gamClient = new GamAuthClient({
+  baseUrl: 'https://idp.miempresa.com/MiApp',
   clientId: 'TU_CLIENT_ID',
-  baseUrl: 'http://<servidor:puerto>/<directorio_virtual>',
-  redirectUri: 'http://localhost:5173/oauth/gam/callback',
+  redirectUri: `${window.location.origin}/oauth/gam/callback`,
+  // o bien, desde las variables de TU app:
+  // getGamConfigFromEnv(import.meta.env, { redirectUri: ... }) devuelve esta misma configuración
 });
+```
 
-// Paso 1: Iniciar login (genera secretos PKCE y devuelve URL)
-const { url } = await client.buildAuthorizeUrl();
-window.location.href = url;
+```tsx
+// src/main.tsx
+import { GamAuthProvider } from '@eleduard/gam-auth/react';
+import { gamClient } from './auth';
 
-// Paso 2: En la pantalla de callback (canjear code por token)
-const params = new URLSearchParams(window.location.search);
-const code = params.get('code');
+createRoot(document.getElementById('root')!).render(
+  <GamAuthProvider client={gamClient}>
+    <App />
+  </GamAuthProvider>
+);
+```
 
-if (code) {
-  const tokenResult = await client.exchangeCodeForToken({ code });
-  if (tokenResult.success && tokenResult.data) {
-    const userResult = await client.getUserInfo(tokenResult.data.access_token);
-    console.log('Usuario autenticado:', userResult.data?.username);
+```tsx
+// Ruta /oauth/gam/callback
+import { GamCallback } from '@eleduard/gam-auth/react';
+
+<GamCallback onSuccess={(r) => navigate(r.returnTo ?? '/', { replace: true })} loading={<p>Ingresando…</p>} />;
+```
+
+```tsx
+// Cualquier componente
+import { useGamAuth } from '@eleduard/gam-auth/react';
+
+function Barra() {
+  const { isAuthenticated, isLoading, user, loginWithRedirect, logout } = useGamAuth();
+  if (isLoading) return null;
+  return isAuthenticated ? (
+    <button onClick={() => logout({ federated: true })}>Salir ({user?.username})</button>
+  ) : (
+    <button onClick={() => loginWithRedirect({ returnTo: location.pathname })}>Ingresar con GAM</button>
+  );
+}
+```
+
+Para llamar a tus APIs, usá `await getAccessToken()`. Renueva el token automáticamente si está por vencer. Más detalles en [Integración con React](./docs/react-integration.md).
+
+## Inicio rápido: JavaScript / TypeScript sin React
+
+```ts
+import { GamAuthClient } from '@eleduard/gam-auth';
+
+const client = new GamAuthClient({ baseUrl, clientId, redirectUri });
+
+// 1. Login
+const { url } = await client.createAuthorizeUrl({ returnTo: '/panel' });
+window.location.assign(url);
+
+// 2. En la página de callback: valida state y vigencia, y canjea el código
+const { tokens, returnTo } = await client.handleCallback();
+const user = await client.getUserInfo(tokens.accessToken);
+```
+
+## Inicio rápido: Node.js (client secret)
+
+```ts
+import { GamServerClient, getGamServerConfigFromEnv } from '@eleduard/gam-auth/server';
+
+// GAM_BASE_URL, GAM_CLIENT_ID, GAM_CLIENT_SECRET, GAM_REDIRECT_URI en el entorno del servidor
+const gam = new GamServerClient(getGamServerConfigFromEnv(process.env));
+
+const tokens = await gam.passwordGrant({ username, password });
+const user = await gam.getUserInfo(tokens.accessToken);
+```
+
+Ver [Node.js / backend](./docs/node-backend.md) para el flujo con redirección y los ejemplos con Express.
+
+---
+
+## Errores
+
+Todas las operaciones lanzan `GamAuthError`, con un `code` estable:
+
+```ts
+import { isGamAuthError } from '@eleduard/gam-auth';
+
+try {
+  await client.handleCallback();
+} catch (err) {
+  if (isGamAuthError(err) && err.code === 'transaction_expired') {
+    // volver a iniciar el login
   }
 }
 ```
 
----
-
-## 📚 Documentación Detallada
-
-Hemos organizado la documentación completa en guías especializadas dentro de la carpeta [`docs/`](./docs/):
-
-1. ⚙️ [**Configuración de GeneXus GAM 18 como IDP**](./docs/configuracion-gam-idp.md)  
-   Guía paso a paso sobre qué casillas marcar en la consola de **GAMHome** (flujo Web con PKCE S256, SSO REST en modo Servidor y scopes de usuario).
-
-2. 🔐 [**Flujo OAuth 2.0 PKCE en Detalle**](./docs/flujo-pkce.md)  
-   Cómo funciona la generación criptográfica de secretos, la protección contra ataques CSRF con `state` y el canje seguro de código por tokens.
-
-3. ⚛️ [**Integración Avanzada con React**](./docs/react-integration.md)  
-   Manejo del callback en una línea, consumo de sesión mediante `useGamAuth`, interceptores de Axios y cierre de sesión federado.
-
-4. 📦 [**Compilación, Empaquetado (`npm pack`) y Distribución**](./docs/compilacion-empaquetado.md)  
-   Configuración de Vite en Library Mode (ESM puro), generación de declaraciones de tipo con TypeScript y distribución local con `.tgz`.
-
-5. 🛠️ [**Solución de Problemas Frecuentes (FAQ / Troubleshooting)**](./docs/solucion-de-problemas.md)  
-   Cómo configurar el proxy de Vite en el puerto `5173` para evitar CORS y 404, resolver errores de bundlers y gestionar cookies de sesión.
+Códigos: `config_error`, `missing_code`, `invalid_state`, `transaction_not_found`, `transaction_expired`, `idp_error` (GAM informó un error; ver `gamCode`), `http_error`, `network_error`, `invalid_response`, `not_authenticated`.
 
 ---
 
-## 📄 Licencia
+## Documentación
 
-MIT © GeneXus GAM Auth Library
+1. [Configuración de GAM 18 como IdP](./docs/configuracion-gam-idp.md): qué habilitar en GAMHome.
+2. [Flujo OAuth 2.0 + PKCE](./docs/flujo-pkce.md): cómo funciona y qué valida la librería.
+3. [Integración con React](./docs/react-integration.md).
+4. [Node.js / backend con client secret](./docs/node-backend.md).
+5. [Compilación y empaquetado](./docs/compilacion-empaquetado.md).
+6. [Solución de problemas](./docs/solucion-de-problemas.md): CORS, proxy y errores frecuentes.
+7. [Migración desde v1](./MIGRATION.md) · [CHANGELOG](./CHANGELOG.md)
+
+## Desarrollo
+
+```bash
+npm install
+npm run typecheck
+npm test
+npm run build && npm run check:dist
+```
+
+## Licencia
+
+MIT

@@ -35,7 +35,7 @@ Dentro de la pantalla de edición de la aplicación, dirígete a la pestaña **A
 2. En el campo **Opción de OAuth 2.0**, selecciona:
    - **`PKCE`**
 3. En el campo **Método PKCE permitido**, selecciona:
-   - **`S256`** *(SHA-256. Es el método estándar de alta seguridad soportado por `@genexus/gam-auth`).*
+   - **`S256`** *(SHA-256. Es el método estándar de alta seguridad soportado por `@eleduard/gam-auth`).*
 
 ### Paso 2.3: Permisos y Scopes de Usuario
 4. En la sección **Scopes de usuario permitidos**, marca las casillas según los datos que tu frontend requiera:
@@ -67,7 +67,7 @@ Para que los endpoints de canje de tokens (`/oauth/gam/access_token`) y consulta
 
 ## 4. (Opcional) Configuración del Flujo REST Services (Password Grant)
 
-Si adicionalmente cuentas con un backend confidencial y necesitas autenticar usuarios enviando usuario y contraseña:
+Si adicionalmente cuentas con un backend confidencial y necesitas autenticar usuarios enviando usuario y contraseña (`GamServerClient.passwordGrant`, ver [Node.js / backend](./node-backend.md)):
 
 1. En la misma pestaña **Autenticación de OAuth**, desplázate hacia abajo hasta la sección **Servicios REST**.
 2. Marca las casillas correspondientes:

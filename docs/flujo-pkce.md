@@ -1,114 +1,106 @@
 # Flujo OAuth 2.0 con PKCE (RFC 7636)
 
-El flujo de **Código de Autorización con Proof Key for Code Exchange (PKCE)** es el estándar oficial recomendado para aplicaciones frontend (Single Page Applications como React, Vue, Angular) y aplicaciones móviles.
+El flujo **Authorization Code con Proof Key for Code Exchange (PKCE)** es el recomendado para aplicaciones que corren en el navegador (SPA con React, Vue o Angular) y para apps móviles.
 
 ---
 
-## 🛡️ ¿Por qué PKCE y no el flujo tradicional?
+## ¿Por qué PKCE y no el client secret?
 
-En el flujo OAuth 2.0 tradicional, para canjear un código de autorización por un token se necesita enviar el secreto de la aplicación (`client_secret`).
+En el flujo tradicional, para canjear el código de autorización la app envía su `client_secret`. En un frontend eso no es seguro: cualquiera puede ver el secret con F12, en el código o en la pestaña Network.
 
-* **El problema en el navegador:** Un frontend es un entorno público. Cualquier usuario o atacante puede abrir las herramientas de desarrollador (*F12*) y ver el `client_secret` en el código fuente o en la pestaña Network.
-* **La solución de PKCE (RFC 7636):** Reemplaza el `client_secret` estático por un **secreto dinámico de un solo uso** generado en cada inicio de sesión:
-  1. El cliente genera un valor secreto aleatorio llamado **`code_verifier`** (entre 43 y 128 caracteres seguros).
-  2. Calcula su hash criptográfico SHA-256 en Base64-URL, llamado **`code_challenge`**.
-  3. Envía únicamente el `code_challenge` a GAM al iniciar el login.
-  4. Tras autenticarse, GAM devuelve un `code`.
-  5. El cliente envía el `code` junto con el `code_verifier` original a `/oauth/gam/access_token`.
-  6. GAM aplica el hash SHA-256 al `code_verifier` recibido y comprueba que coincida con el `code_challenge` del paso 3. Si coincide, entrega el token. **Nadie que intercepte el código puede usarlo sin conocer el secreto que generó el navegador**.
+PKCE reemplaza ese secreto fijo por uno **dinámico, de un solo uso**, generado en cada login:
+
+1. La librería genera un **`code_verifier`**: 32 bytes aleatorios en base64url, es decir 43 caracteres y 256 bits de entropía.
+2. Calcula **`code_challenge` = BASE64URL(SHA-256(verifier))** (método `S256`).
+3. Envía a GAM solo el `code_challenge`.
+4. GAM autentica al usuario y redirige a la app con un `code`.
+5. La app envía el `code` junto con el `code_verifier` original a `/oauth/gam/access_token`.
+6. GAM verifica que SHA-256(verifier) coincida con el challenge. Quien intercepte el `code` no puede usarlo sin el verifier.
+
+Además, el parámetro **`state`** (aleatorio, RFC 6749 §10.12) asegura que el callback corresponda a un login iniciado por esta app (protección CSRF).
 
 ---
 
-## 🔄 Los 3 Pasos del Flujo en Código
+## El flujo con `GamAuthClient`
 
-### 1. Iniciar el Login (`buildAuthorizeUrl`)
-
-Genera los secretos, los persiste temporalmente en el almacenamiento (por defecto `sessionStorage`) y construye la URL de redirección a GAM:
-
-```typescript
-import { GamAuthClient } from '@genexus/gam-auth';
+```ts
+import { GamAuthClient } from '@eleduard/gam-auth';
 
 const client = new GamAuthClient({
+  baseUrl: 'https://idp.miempresa.com/MiApp',
   clientId: 'TU_CLIENT_ID',
-  baseUrl: 'http://<servidor:puerto>/<directorio_virtual>',
-  redirectUri: 'http://localhost:5173/oauth/gam/callback',
+  redirectUri: 'https://app.miempresa.com/oauth/gam/callback',
 });
-
-// Genera code_verifier, code_challenge (S256) y state
-const { url, codeVerifier, state } = await client.buildAuthorizeUrl();
-
-// Redirige al usuario al formulario oficial de GAM
-window.location.href = url;
 ```
 
-URL generada de ejemplo:
+### 1. Iniciar el login
+
+```ts
+const { url } = await client.createAuthorizeUrl({ returnTo: '/panel' });
+window.location.assign(url);
+```
+
+La librería genera `code_verifier`, `code_challenge` y `state`. Guarda la **transacción** (verifier, state, redirectUri, returnTo y fecha) en `sessionStorage`, bajo la clave `gam:tx`, y arma la URL:
+
 ```text
-http://<servidor:puerto>/<directorio_virtual>/oauth/gam/signin
-  ?client_id=TU_CLIENT_ID
-  &redirect_uri=http%3A%2F%2Flocalhost%3A5173%2Foauth%2Fgam%2Fcallback
-  &response_type=code
-  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+https://idp.miempresa.com/MiApp/oauth/gam/signin
+  ?response_type=code
+  &client_id=TU_CLIENT_ID
+  &redirect_uri=https%3A%2F%2Fapp.miempresa.com%2Foauth%2Fgam%2Fcallback
+  &scope=gam_user_data%2Bgam_user_roles
+  &state=...
+  &code_challenge=...
   &code_challenge_method=S256
-  &state=xyz123...
-  &scope=gam_user_data+gam_user_roles
+```
+
+### 2. Procesar el callback
+
+GAM vuelve a `redirectUri?code=...&state=...`. Para procesarlo:
+
+```ts
+const { tokens, returnTo } = await client.handleCallback(); // usa window.location.href
+```
+
+`handleCallback()` hace, en este orden:
+
+1. Obtiene y **elimina** la transacción correspondiente al `state`. Se elimina siempre, aunque después algo falle, porque el código es de un solo uso.
+2. Si GAM devolvió `error`, lanza `idp_error`.
+3. Si falta `code`, lanza `missing_code`.
+4. Si falta `state` o no coincide con ningún login iniciado, lanza `invalid_state`. **No hay forma de omitir esta validación.**
+5. Si no hay ninguna transacción guardada (otra pestaña u otro navegador, o storage borrado), lanza `transaction_not_found`.
+6. Si la transacción tiene más de 10 minutos (configurable con `transactionTtlMs`), lanza `transaction_expired`.
+7. Canjea el código con el `code_verifier` y devuelve tokens normalizados (`accessToken`, `refreshToken`, `expiresAt`…).
+
+Es **idempotente por `code`**: si se llama dos veces con la misma URL, como pasa con React StrictMode, se hace un solo canje y ambas llamadas reciben el mismo resultado.
+
+### 3. Usar los tokens
+
+```ts
+const user = await client.getUserInfo(tokens.accessToken); // GET /oauth/gam/userinfo
+// Más tarde:
+const renewed = await client.refreshToken(tokens.refreshToken!);
 ```
 
 ---
 
-### 2. Validar el Retorno en el Callback (`/oauth/gam/callback`)
+## Opciones útiles
 
-Cuando GAM valida las credenciales del usuario, lo devuelve a tu `redirectUri` con dos parámetros en la URL:
-`http://localhost:5173/oauth/gam/callback?code=AUTH_CODE&state=xyz123...`
-
-```typescript
-const params = new URLSearchParams(window.location.search);
-const code = params.get('code');
-const state = params.get('state');
-
-// 1. Validar el token 'state' para prevenir ataques CSRF
-const sesionGuardada = await client.getStoredPkceSession();
-if (sesionGuardada?.state && state && sesionGuardada.state !== state) {
-  throw new Error('Alerta: Posible ataque CSRF (el state no coincide).');
-}
-```
-
----
-
-### 3. Canjear el Código por Tokens y Obtener Perfil
-
-El cliente recupera automáticamente el `code_verifier` guardado en la sesión y hace la solicitud HTTP POST a GAM:
-
-```typescript
-// 2. Canjear código por el access_token
-const tokenResult = await client.exchangeCodeForToken({ code });
-
-if (!tokenResult.success || !tokenResult.data?.access_token) {
-  throw new Error('Error al canjear el código por el token');
-}
-
-const accessToken = tokenResult.data.access_token;
-console.log('Token obtenido:', accessToken);
-
-// 3. Consultar los datos del usuario en /oauth/gam/userinfo
-const userResult = await client.getUserInfo(accessToken);
-
-if (userResult.success && userResult.data) {
-  console.log('Usuario autenticado:', userResult.data.username);
-  console.log('Nombre:', userResult.data.first_name);
-  console.log('Email:', userResult.data.email);
-  console.log('Roles:', userResult.data.roles);
-}
-
-// 4. Limpiar los secretos temporales de PKCE
-await client.clearPkceSession();
-```
-
----
-
-## 🔒 Parámetros de Seguridad Implementados
-
-| Parámetro | Estándar | Propósito |
+| Opción | Default | Uso |
 | :--- | :--- | :--- |
-| `code_verifier` | RFC 7636 | Cadena aleatoria de 64 caracteres criptográficamente seguros (`crypto.getRandomValues`). |
-| `code_challenge` | S256 | Hash SHA-256 codificado en Base64-URL (`S256`). GAM no admite `plain` por motivos de seguridad. |
-| `state` | RFC 6749 §10.12 | Token aleatorio para mitigar ataques de Cross-Site Request Forgery (CSRF). |
+| `publicUrl` | `baseUrl` | URL para la navegación (signin/signout), si las llamadas REST pasan por un proxy. |
+| `scope` | `gam_user_data+gam_user_roles` | Scopes solicitados. |
+| `transactionStorage` | `sessionStorage` | Usá `new BrowserStorage('local')` si el login se abre en otra pestaña. |
+| `storageKeyPrefix` | `gam` | Aísla varias apps en el mismo origen. |
+| `transactionTtlMs` | `600000` | Vida máxima de un login iniciado. |
+| `endpoints` | rutas estándar de GAM | Rutas relativas o URLs absolutas personalizadas. |
+| `fetch` | `globalThis.fetch` | Inyectar fetch (tests, proxies). |
+
+---
+
+## Parámetros de seguridad
+
+| Parámetro | Estándar | Implementación |
+| :--- | :--- | :--- |
+| `code_verifier` | RFC 7636 §4.1 | 32 bytes de `crypto.getRandomValues` en base64url (43 caracteres, sin sesgo). |
+| `code_challenge` | RFC 7636 §4.2 | SHA-256 en base64url (`S256`). No se usa `plain`. |
+| `state` | RFC 6749 §10.12 | 32 bytes aleatorios. Validación estricta: siempre obligatorio. |
